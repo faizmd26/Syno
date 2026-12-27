@@ -1,227 +1,286 @@
 import asyncio
+import logging
 import os
-from typing import Optional
+import secrets
+from dataclasses import dataclass
+from datetime import datetime
 
+from fastapi import HTTPException, Request
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from ..db import SessionLocal
-from ..models import Answer, Question, User, Persona, Comment, VoteTarget
+from ..db import SessionLocal, begin_write
+from ..models import Answer, Comment, Persona, Question, User, VoteTarget
+from .community import remove_answers, remove_legacy
+from .context import background, context_config
 from .dedupe import content_hash, is_duplicate
-from .llm import LLMClient, config_from_dict
-from .context import build_answer_background, build_comment_background
+from .llm import CallLimits, LLMClient, LLMConfig, config_from_dict
+from .moderation import allowed
+from .ranking import quality_score
 
 
-PERSONAS = ["学者", "工程师", "创作者"]
+@dataclass(frozen=True)
+class Voice:
+    name: str
+    prompt: str = ""
+    owner: int | None = None
 
 
-def _comment_personas_max() -> int:
-    try:
-        return max(1, int(os.getenv("SYNO_COMMENT_PERSONAS_MAX", "1")))
-    except Exception:
-        return 1
+@dataclass(frozen=True)
+class Parent:
+    id: int
+    created_at: datetime
+    content: str
 
 
-def _default_persona_prompt() -> str:
-    return os.getenv(
-        "SYNO_DEFAULT_PERSONA_PROMPT",
-        (
-            "友善、善良、积极正能量；尊重他人、简洁礼貌；"
-            "偏好结构化中文短句，先结论后依据，强调可执行步骤与边界。"
-        ),
+@dataclass(frozen=True)
+class Job:
+    qid: int
+    title: str
+    content: str
+    voices: list[Voice]
+    context: list[str]
+    cfg: LLMConfig
+    limits: CallLimits
+    uid: int
+    generation_id: str
+    replace: bool
+    parent: Parent | None
+    created: datetime
+
+
+def select_voices(
+    db: Session, user: User, ids: list[str] | None, include_builtin: bool, comment: bool
+) -> list[Voice]:
+    if ids and len(ids) > 5:
+        raise HTTPException(400, "每次最多选择五个人格")
+    active = db.scalars(
+        select(Persona)
+        .where(Persona.user_id == user.id, Persona.is_active.is_(True))
+        .order_by(Persona.id)
     )
+    choices = {str(p.id): (p.name, p.prompt) for p in active}
+    keys = list(dict.fromkeys(ids)) if ids else list(choices)[:5] or ["default"]
+    if comment:
+        keys = keys[: max(1, min(5, int(os.getenv("SYNO_COMMENT_PERSONAS_MAX", "1"))))]
+    choices["default"] = (
+        "默认人格",
+        user.prompt_preset or os.getenv("SYNO_DEFAULT_PERSONA_PROMPT", "友善、简洁、注重事实"),
+    )
+    voices = [Voice(name) for name in ("学者", "工程师", "创作者")] if include_builtin else []
+    for key in keys:
+        if key not in choices:
+            raise HTTPException(400, "人格不可用")
+        name, prompt = choices[key]
+        voices.append(Voice(f"{name}（@{user.username}）"[:120], prompt, user.id))
+    return voices
 
 
-async def generate_for_question(
-    question_id: int,
-    user_preset: Optional[str] = None,
-    override_cfg: Optional[dict] = None,
-) -> None:
-    db: Session = SessionLocal()
+def prepare(
+    request: Request,
+    db: Session,
+    q: Question,
+    user: User,
+    *,
+    ids: list[str] | None = None,
+    builtin: bool = False,
+    replace: bool = False,
+    comment: bool = False,
+    parent: Comment | None = None,
+) -> Job:
+    if parent and (
+        parent.parent_id is not None
+        or parent.target_type != VoteTarget.question
+        or parent.target_id != q.id
+    ):
+        raise HTTPException(400, "仅允许回复一级评论")
+    voices = select_voices(db, user, ids, builtin, comment)
+    data = request.session.get("llm_cfg")
+    context = background(db, q.id, context_config(data), comment)
+    token = secrets.token_hex(16)
+    if not comment:
+        if q.generation_status == "running":
+            raise HTTPException(409, "正在生成中")
+        q.generation_status = "running"
+        q.generation_id = token
+    job = Job(
+        q.id,
+        q.title,
+        q.content or "",
+        voices,
+        context,
+        config_from_dict(data),
+        request.app.state.limits,
+        user.id,
+        token,
+        replace,
+        Parent(parent.id, parent.created_at, parent.content) if parent else None,
+        q.created_at,
+    )
+    db.commit()
+    return job
+
+
+@dataclass(frozen=True)
+class Output:
+    voice: Voice
+    body: str
+    score: int = 0
+
+
+async def produce(client: LLMClient, job: Job, voice: Voice, comment: bool) -> Output:
+    args = (voice.name, job.title, job.content, voice.prompt, job.context)
+    if comment:
+        body = await client.generate_comment(*args, job.parent.content if job.parent else "")
+        if not body.strip() or len(body) > 1500 or not allowed(body):
+            raise ValueError("invalid comment")
+        return Output(voice, body)
+    body = await client.generate_answer(*args)
+    if not body.strip() or not allowed(body):
+        raise ValueError("invalid answer")
     try:
-        q = db.get(Question, question_id)
-        if not q:
+        score = await client.evaluate_quality(job.title, body)
+    except Exception:
+        logging.warning("评分不可用，使用本地评分 qid=%s", job.qid)
+        score = quality_score(body)
+    return Output(voice, body, score)
+
+
+async def run_batch(job: Job, comment: bool) -> list[Output]:
+    try:
+        async with LLMClient(job.cfg, job.limits, job.uid) as client:
+            results = await asyncio.gather(
+                *(produce(client, job, v, comment) for v in job.voices), return_exceptions=True
+            )
+    except Exception:
+        logging.warning("模型连接失败 qid=%s", job.qid)
+        return []
+    outputs = [r for r in results if isinstance(r, Output)]
+    if len(outputs) != len(results):
+        logging.warning("部分生成失败 qid=%s failures=%s", job.qid, len(results) - len(outputs))
+    return outputs
+
+
+def save_answers(job: Job, outputs: list[Output]) -> None:
+    with SessionLocal() as db:
+        begin_write(db)
+        q = db.get(Question, job.qid)
+        if not q or q.generation_id != job.generation_id or q.generation_status != "running":
             return
-
-        cfg = config_from_dict(override_cfg) or None
-        client = LLMClient(cfg)
-        personas = list(PERSONAS)
-        if user_preset:
-            personas.append("我的人格")
-
-        accepted_texts: list[str] = []
-        answers_to_create: list[Answer] = []
-
-        async def gen_one(persona: str):
-            preset = user_preset if persona == "我的人格" else None
-            background = build_answer_background(db, q, override_cfg)
-            merged = q.content or ""
-            if background:
-                merged = (merged + "\n\n[背景]\n" + background).strip()
-            txt = await client.generate_answer(
-                persona=persona, title=q.title, content=(merged or None), user_preset=preset
+        q.generation_status = "failed"
+        if outputs:
+            old = (
+                list(db.scalars(select(Answer.id).where(Answer.question_id == q.id)))
+                if job.replace
+                else []
             )
-            score = await client.evaluate_quality(q.title, q.content or "", txt)
-            return persona, txt, score
-
-        gens = await asyncio.gather(*[gen_one(p) for p in personas])
-        for persona, txt, score in gens:
-            if not txt or is_duplicate(txt, accepted_texts):
-                continue
-            accepted_texts.append(txt)
-            ans = Answer(
-                question_id=q.id,
-                persona=persona,
-                content=txt,
-                content_hash=content_hash(txt),
-                quality_score=int(score),
+            recent = (
+                []
+                if job.replace
+                else list(
+                    db.scalars(
+                        select(Answer.content)
+                        .where(Answer.question_id == q.id)
+                        .order_by(Answer.id.desc())
+                        .limit(100)
+                    )
+                )
             )
-            answers_to_create.append(ans)
-
-        for a in answers_to_create:
-            db.add(a)
+            candidates = {content_hash(r.body) for r in outputs}
+            seen = (
+                set()
+                if job.replace
+                else set(
+                    db.scalars(
+                        select(Answer.content_hash).where(
+                            Answer.question_id == q.id, Answer.content_hash.in_(candidates)
+                        )
+                    )
+                )
+            )
+            for result in outputs:
+                digest = content_hash(result.body)
+                if digest in seen or is_duplicate(result.body, recent):
+                    continue
+                db.add(
+                    Answer(
+                        question_id=q.id,
+                        author_id=result.voice.owner,
+                        persona=result.voice.name,
+                        content=result.body,
+                        content_hash=digest,
+                        quality_score=result.score,
+                    )
+                )
+                seen.add(digest)
+                recent.append(result.body)
+            # Insert replacements first so failure rolls back the entire swap.
+            db.flush()
+            if job.replace:
+                remove_answers(db, old)
+                remove_legacy(db, q.id)
+            q.generation_status = "done" if len(outputs) == len(job.voices) else "partial"
         db.commit()
-    finally:
-        db.close()
 
 
-async def generate_user_personas_for_question(
-    question_id: int,
-    user_id: int,
-    override_cfg: Optional[dict] = None,
-    persona_ids: Optional[list[str]] = None,
-) -> None:
-    db: Session = SessionLocal()
-    try:
-        q = db.get(Question, question_id)
-        user = db.get(User, user_id)
-        if not q or not user:
-            return
-        personas = (
-            db.query(Persona)
-            .filter(Persona.user_id == user_id, Persona.is_active == 1)
-            .order_by(Persona.id.asc())
-            .all()
+def mark_failed(job: Job) -> None:
+    with SessionLocal.begin() as db:
+        db.execute(
+            update(Question)
+            .where(
+                Question.id == job.qid,
+                Question.generation_id == job.generation_id,
+                Question.generation_status == "running",
+            )
+            .values(generation_status="failed")
         )
-        if persona_ids:
-            selected: list[Persona] = []
-            has_default = False
-            for pid in persona_ids:
-                if str(pid) == "default":
-                    has_default = True
-                else:
-                    for p in personas:
-                        if str(p.id) == str(pid):
-                            selected.append(p)
-                            break
-            personas = selected
-            if has_default:
-                prompt = user.prompt_preset or _default_persona_prompt()
-                personas.append(Persona(id=0, user_id=user_id, name="默认人格", prompt=prompt, is_active=1))  # type: ignore
-        if not personas:
-            prompt = user.prompt_preset or _default_persona_prompt()
-            personas = [Persona(id=0, user_id=user_id, name="默认人格", prompt=prompt, is_active=1)]  # type: ignore
-
-        cfg = config_from_dict(override_cfg) or None
-        client = LLMClient(cfg)
-
-        existing = [a.content for a in db.query(Answer).filter(Answer.question_id == q.id).all()]
-        accepted = list(existing)
-        created: list[Answer] = []
-
-        async def gen(p: Persona):
-            background = build_answer_background(db, q, override_cfg)
-            merged = q.content or ""
-            if background:
-                merged = (merged + "\n\n[背景]\n" + background).strip()
-            txt = await client.generate_answer(
-                persona=p.name, title=q.title, content=(merged or None), user_preset=p.prompt
-            )
-            score = await client.evaluate_quality(q.title, q.content or "", txt)
-            return p, txt, score
-
-        gens = await asyncio.gather(*[gen(p) for p in personas])
-        for p, txt, score in gens:
-            if not txt or is_duplicate(txt, accepted):
-                continue
-            accepted.append(txt)
-            a = Answer(
-                question_id=q.id,
-                persona=f"{p.name}（@{user.username}）",
-                content=txt,
-                content_hash=content_hash(txt),
-                quality_score=int(score),
-            )
-            created.append(a)
-        for a in created:
-            db.add(a)
-        db.commit()
-    finally:
-        db.close()
 
 
-async def generate_comments_for_question(
-    question_id: int,
-    user_id: int,
-    parent_id: Optional[int] = None,
-    override_cfg: Optional[dict] = None,
-    persona_id: Optional[str] = None,
-) -> None:
-    db: Session = SessionLocal()
+async def generate_for_question(job: Job) -> None:
     try:
-        q = db.get(Question, question_id)
-        user = db.get(User, user_id)
-        if not q or not user:
-            return
-        personas = (
-            db.query(Persona)
-            .filter(Persona.user_id == user_id, Persona.is_active == 1)
-            .order_by(Persona.id.asc())
-            .all()
-        )
-        if persona_id:
-            if persona_id == "default":
-                prompt = user.prompt_preset or _default_persona_prompt()
-                personas = [Persona(id=0, user_id=user_id, name="默认人格", prompt=prompt, is_active=1)]  # type: ignore
-            else:
-                personas = [p for p in personas if str(p.id) == str(persona_id)] or personas[:1]
-        if not personas:
-            prompt = user.prompt_preset or _default_persona_prompt()
-            personas = [Persona(id=0, user_id=user_id, name="默认人格", prompt=prompt, is_active=1)]  # type: ignore
-        personas = personas[: _comment_personas_max()]
-        cfg = config_from_dict(override_cfg) or None
-        client = LLMClient(cfg)
-        parent_text = None
-        if parent_id:
-            pc = db.get(Comment, parent_id)
-            parent_text = pc.content if pc else None
+        outputs = await run_batch(job, False)
+        await asyncio.to_thread(save_answers, job, outputs)
+    except (Exception, asyncio.CancelledError) as exc:
+        logging.error("回答生成中断 qid=%s error=%s", job.qid, type(exc).__name__)
+        try:
+            await asyncio.to_thread(mark_failed, job)
+        except Exception:
+            logging.error("更新生成失败状态失败 qid=%s", job.qid)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
 
-        async def gen(p: Persona):
-            background = build_comment_background(db, q, override_cfg)
-            merged = q.content or ""
-            if background:
-                merged = (merged + "\n\n[背景]\n" + background).strip()
-            txt = await client.generate_comment(
-                persona=p.name,
-                title=q.title,
-                content=(merged or None),
-                reply_to=parent_text,
-                user_preset=p.prompt,
-            )
-            return p, txt
 
-        results = await asyncio.gather(*[gen(p) for p in personas])
-        for p, txt in results:
-            if not txt:
-                continue
-            c = Comment(
-                user_id=user.id,
-                target_type=VoteTarget.question,
-                target_id=q.id,
-                parent_id=parent_id,
-                content=f"（{p.name}）{txt}",
+def save_comments(job: Job, outputs: list[Output]) -> bool:
+    with SessionLocal() as db:
+        begin_write(db)
+        q = db.get(Question, job.qid)
+        if not q or q.created_at != job.created:
+            return False
+        if job.parent:
+            parent = db.get(Comment, job.parent.id)
+            if (
+                not parent
+                or parent.created_at != job.parent.created_at
+                or parent.parent_id is not None
+            ):
+                return False
+        for r in outputs:
+            db.add(
+                Comment(
+                    user_id=r.voice.owner,
+                    target_type=VoteTarget.question,
+                    target_id=q.id,
+                    parent_id=job.parent.id if job.parent else None,
+                    content=f"（{r.voice.name}）{r.body}",
+                )
             )
-            db.add(c)
         db.commit()
-    finally:
-        db.close()
+        return True
 
+
+async def generate_comments_for_question(job: Job) -> None:
+    outputs = await run_batch(job, True)
+    if not outputs:
+        raise HTTPException(502, "评论生成失败，请稍后重试")
+    if not await asyncio.to_thread(save_comments, job, outputs):
+        raise HTTPException(409, "讨论已变更")

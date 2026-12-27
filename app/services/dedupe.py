@@ -1,24 +1,26 @@
-from difflib import SequenceMatcher
-from hashlib import sha1
-from typing import Iterable
+from collections import Counter
+from collections.abc import Iterable
+from hashlib import sha256
+from unicodedata import normalize as unicode_normalize
 
 
 def normalize(text: str) -> str:
-    return "".join(ch for ch in text.strip() if ch.isprintable())
+    return " ".join(unicode_normalize("NFKC", text).casefold().split())
 
 
 def content_hash(text: str) -> str:
-    return sha1(normalize(text).encode("utf-8")).hexdigest()
+    return sha256(normalize(text).encode()).hexdigest()
 
 
-def is_similar(a: str, b: str, threshold: float = 0.92) -> bool:
-    ratio = SequenceMatcher(None, normalize(a), normalize(b)).ratio()
-    return ratio >= threshold
+def grams(text: str) -> Counter[str]:
+    t = normalize(text)[:2048]
+    return Counter(t[i : i + 3] for i in range(max(1, len(t) - 2)))
 
 
 def is_duplicate(candidate: str, accepted: Iterable[str], threshold: float = 0.92) -> bool:
-    for t in accepted:
-        if is_similar(candidate, t, threshold=threshold):
+    a = grams(candidate)
+    for text in accepted:
+        b = grams(text)
+        if (a & b).total() >= threshold * (a | b).total():
             return True
     return False
-
