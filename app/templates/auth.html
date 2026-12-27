@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% set signup = request.url.path == '/signup' %}
+{% set heading = '注册' if signup else '登录' %}
+{% block title %}{{ heading }}{% endblock %}
+{% block content %}
+<article class="compact">
+  <h1>{{ heading }}</h1>
+  {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="{{ request.url.path }}" class="stack">
+    {{ csrf() }}
+    <label>用户名<input name="username" autocomplete="username" required maxlength="50"></label>
+    <label>密码<input type="password" name="password" autocomplete="{{ 'new-password' if signup else 'current-password' }}" required></label>
+    {% if signup %}<small>用户名为 3–32 位英文字母、数字、点、下划线或短横线。密码为 8–128 位，须含字母和数字。</small>{% endif %}
+    <button>{{ heading }}</button>
+    {% if signup %}<a href="/login">已有账号，去登录</a>{% else %}<a href="/signup">注册新账号</a>{% endif %}
+  </form>
+</article>
+{% endblock %}
