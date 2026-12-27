@@ -1,26 +1,31 @@
 from __future__ import annotations
 
-from datetime import datetime
-from enum import Enum
-from typing import Optional
+from datetime import UTC, datetime
+from enum import StrEnum
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
-    Column,
     DateTime,
-    Enum as SAEnum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    func,
 )
+from sqlalchemy import Enum as SAEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
 
 
-class VoteTarget(str, Enum):
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class VoteTarget(StrEnum):
     question = "question"
     answer = "answer"
     persona = "persona"
@@ -31,63 +36,61 @@ class User(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     username: Mapped[str] = mapped_column(String(50), unique=True, index=True)
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     password_hash: Mapped[str] = mapped_column(String(255))
-    prompt_preset: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    prompt_preset: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
-    questions: Mapped[list[Question]] = relationship("Question", back_populates="author")  # type: ignore[name-defined]
-    comments: Mapped[list[Comment]] = relationship("Comment", back_populates="author")  # type: ignore[name-defined]
-    personas: Mapped[list["Persona"]] = relationship("Persona", back_populates="owner", cascade="all, delete-orphan")
+    questions: Mapped[list[Question]] = relationship("Question", back_populates="author")
+    comments: Mapped[list[Comment]] = relationship("Comment", back_populates="author")
+    personas: Mapped[list[Persona]] = relationship(
+        "Persona", back_populates="owner", cascade="all, delete-orphan"
+    )
+
+
+Index("uq_username_lower", func.lower(User.username), unique=True)
 
 
 class Question(Base):
     __tablename__ = "questions"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    generation_id: Mapped[str | None] = mapped_column(String(64))
+    generation_status: Mapped[str] = mapped_column(
+        String(16), default="idle", server_default="idle"
+    )
     title: Mapped[str] = mapped_column(String(200), index=True)
-    content: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    author_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    author_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
 
-    author: Mapped[Optional[User]] = relationship("User", back_populates="questions")
-    answers: Mapped[list[Answer]] = relationship("Answer", back_populates="question", cascade="all, delete-orphan")  # type: ignore[name-defined]
-    consensus: Mapped[Optional[Consensus]] = relationship("Consensus", back_populates="question", uselist=False)  # type: ignore[name-defined]
+    author: Mapped[User | None] = relationship("User", back_populates="questions")
+    answers: Mapped[list[Answer]] = relationship(
+        "Answer", back_populates="question", cascade="all, delete-orphan"
+    )
 
 
 class Answer(Base):
     __tablename__ = "answers"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    question_id: Mapped[int] = mapped_column(Integer, ForeignKey("questions.id"), index=True)
-    persona: Mapped[str] = mapped_column(String(50), index=True)
-    content: Mapped[str] = mapped_column(Text)
-    quality_score: Mapped[float] = mapped_column(
-        # store as int0..100 for simplicity; adjust later
-        Integer, default=0
+    question_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("questions.id", ondelete="CASCADE"), index=True
     )
-    content_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    author_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    persona: Mapped[str] = mapped_column(String(120), index=True)
+    content: Mapped[str] = mapped_column(Text)
+    quality_score: Mapped[int] = mapped_column(Integer, default=0)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
-    question: Mapped[Question] = relationship("Question", back_populates="answers")  # type: ignore[name-defined]
-
-
-class Consensus(Base):
-    __tablename__ = "consensus"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    question_id: Mapped[int] = mapped_column(Integer, ForeignKey("questions.id"), unique=True)
-    conclusion: Mapped[str] = mapped_column(Text)
-    evidence: Mapped[str] = mapped_column(Text)
-    divergence: Mapped[str] = mapped_column(Text)
-    summary: Mapped[str] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-
-    question: Mapped[Question] = relationship("Question", back_populates="consensus")  # type: ignore[name-defined]
+    question: Mapped[Question] = relationship("Question", back_populates="answers")
 
 
 class Vote(Base):
     __tablename__ = "votes"
     __table_args__ = (
+        Index("ix_votes_target", "target_type", "target_id"),
         UniqueConstraint("user_id", "target_type", "target_id", name="uq_vote_once"),
         CheckConstraint("value in (-1, 0, 1)", name="ck_vote_value"),
     )
@@ -97,22 +100,25 @@ class Vote(Base):
     target_type: Mapped[VoteTarget] = mapped_column(SAEnum(VoteTarget))
     target_id: Mapped[int] = mapped_column(Integer)
     value: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 
 class Comment(Base):
     __tablename__ = "comments"
+    __table_args__ = (Index("ix_comments_target", "target_type", "target_id", "created_at"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"))
     target_type: Mapped[VoteTarget] = mapped_column(SAEnum(VoteTarget))
     target_id: Mapped[int] = mapped_column(Integer)
-    parent_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("comments.id"), nullable=True)
+    parent_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("comments.id", ondelete="CASCADE"), nullable=True
+    )
     content: Mapped[str] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
-    author: Mapped[User] = relationship("User", back_populates="comments")  # type: ignore[name-defined]
-    parent: Mapped[Optional[Comment]] = relationship("Comment", remote_side="Comment.id")  # type: ignore[name-defined]
+    author: Mapped[User] = relationship("User", back_populates="comments")
+    parent: Mapped[Comment | None] = relationship("Comment", remote_side="Comment.id")
 
 
 class Persona(Base):
@@ -122,8 +128,8 @@ class Persona(Base):
     user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), index=True)
     name: Mapped[str] = mapped_column(String(50))
     prompt: Mapped[str] = mapped_column(Text)
-    is_active: Mapped[int] = mapped_column(Integer, default=1)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
     owner: Mapped[User] = relationship("User", back_populates="personas")
 
@@ -136,6 +142,15 @@ class PersonaHub(Base):
     name: Mapped[str] = mapped_column(String(50))
     prompt: Mapped[str] = mapped_column(Text)
     uses_count: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
 
     owner: Mapped[User] = relationship("User")
+
+
+class HubUse(Base):
+    __tablename__ = "hub_uses"
+    hub_id: Mapped[int] = mapped_column(
+        ForeignKey("persona_hub.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    persona_id: Mapped[int | None] = mapped_column(ForeignKey("personas.id", ondelete="SET NULL"))

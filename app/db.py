@@ -1,29 +1,48 @@
 import os
-from contextlib import contextmanager
-from datetime import datetime
-from typing import Generator
+import sqlite3
+from collections.abc import Iterator
+from pathlib import Path
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, declarative_base, sessionmaker
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 
-DB_URL = os.getenv("SYNO_DB_URL", "sqlite:///./syno.db")
-connect_args = {"check_same_thread": False} if DB_URL.startswith("sqlite") else {}
-engine = create_engine(DB_URL, connect_args=connect_args, future=True)
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+class Base(DeclarativeBase):
+    pass
 
-Base = declarative_base()
+
+engine = create_engine(
+    os.getenv("SYNO_DB_URL", "sqlite:///./syno.db"), connect_args={"check_same_thread": False}
+)
+SessionLocal = sessionmaker(engine, expire_on_commit=False)
+
+
+@event.listens_for(engine, "connect")
+def configure_sqlite(connection: sqlite3.Connection, record: object) -> None:
+    connection.execute("PRAGMA busy_timeout=5000")
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
+
+
+def begin_write(db: Session) -> None:
+    # Serialize read-check-write operations before reading polymorphic targets.
+    db.execute(text("BEGIN IMMEDIATE"))
 
 
 def init_db() -> None:
-    from . import models  # noqa: F401 - ensure models are imported
-    Base.metadata.create_all(bind=engine)
+    from . import models  # noqa: F401
+
+    cfg = Config()
+    cfg.set_main_option("script_location", str(Path(__file__).with_name("migrations")))
+    with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        cfg.attributes["connection"] = conn
+        command.upgrade(cfg, "head")
 
 
-def get_session() -> Generator[Session, None, None]:
-    db = SessionLocal()
-    try:
+def get_session() -> Iterator[Session]:
+    with SessionLocal() as db:
         yield db
-    finally:
-        db.close()
-

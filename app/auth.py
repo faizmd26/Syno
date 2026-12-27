@@ -1,60 +1,91 @@
+import base64
+import hashlib
+import hmac
 import os
-from typing import Optional
+import re
+import secrets
+from typing import Annotated
 
-from fastapi import Depends, HTTPException, Request, status
-from itsdangerous import BadSignature, Signer
-from passlib.context import CryptContext
-from sqlalchemy import select
+import bcrypt
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from .db import get_session
 from .models import User
 
-
-# Use PBKDF2-SHA256 to avoid platform-specific bcrypt issues/warnings.
-# You can later add "bcrypt" to schemes for backward-compat if needed.
-pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+ROUNDS = 600_000
+DB = Annotated[Session, Depends(get_session)]
 
 
 def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, ROUNDS)
+    return f"pbkdf2_sha256${ROUNDS}${salt.hex()}${digest.hex()}"
+
+
+def _decode_legacy(s: str) -> bytes:
+    return base64.b64decode(s.replace(".", "+") + "=" * (-len(s) % 4), validate=True)
 
 
 def verify_password(password: str, password_hash: str) -> bool:
-    return pwd_context.verify(password, password_hash)
-
-
-def get_current_user(
-    request: Request, db: Session = Depends(get_session)
-) -> Optional[User]:
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return None
-    user = db.get(User, int(user_id))
-    return user
-
-
-def require_user(
-    user: Optional[User] = Depends(get_current_user),
-):
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
-    return user
-
-
-def is_admin_username(username: str) -> bool:
-    admins = os.getenv("SYNO_ADMIN_USERS", "").split(",")
-    admins = [a.strip() for a in admins if a.strip()]
-    return username in admins
-
-
-def get_is_admin(user: Optional[User] = Depends(get_current_user)) -> bool:
-    if not user:
+    try:
+        if password_hash.startswith(("$2b$", "$2a$", "$2y$")):
+            return bcrypt.checkpw(password.encode(), password_hash.encode())
+        algorithm, count, salt, expected = password_hash.lstrip("$").split("$")
+        if algorithm == "pbkdf2-sha256":
+            raw, check = _decode_legacy(salt), _decode_legacy(expected)
+        elif algorithm == "pbkdf2_sha256":
+            raw, check = bytes.fromhex(salt), bytes.fromhex(expected)
+        else:
+            return False
+        if not 1 <= int(count) <= 2_000_000:
+            return False
+        return hmac.compare_digest(
+            hashlib.pbkdf2_hmac("sha256", password.encode(), raw, int(count)), check
+        )
+    except ValueError:
         return False
-    return is_admin_username(user.username)
 
 
-def require_admin(user: Optional[User] = Depends(get_current_user)):
-    if not user or not is_admin_username(user.username):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
+def valid_credentials(username: str, password: str) -> bool:
+    return bool(
+        re.fullmatch(r"[a-zA-Z0-9_.-]{3,32}", username)
+        and 8 <= len(password) <= 128
+        and any(c.isalpha() for c in password)
+        and any(c.isdigit() for c in password)
+        and username.casefold() != password.casefold()
+    )
+
+
+def valid_signup(username: str, password: str) -> bool:
+    reserved = {
+        "root",
+        "admin",
+        "system",
+        *(n.strip().lower() for n in os.getenv("SYNO_ADMIN_USERS", "").split(",")),
+    }
+    return username.lower() not in reserved and valid_credentials(username, password)
+
+
+def current_user(request: Request, db: DB) -> User | None:
+    uid = request.session.get("user_id")
+    return db.get(User, uid) if isinstance(uid, int) else None
+
+
+Viewer = Annotated[User | None, Depends(current_user)]
+
+
+def require_user(user: Viewer) -> User:
+    if not user:
+        raise HTTPException(401, "请先登录")
     return user
+
+
+def require_admin(user: Viewer) -> User:
+    if not user or not user.is_admin:
+        raise HTTPException(403, "仅限管理员")
+    return user
+
+
+Member = Annotated[User, Depends(require_user)]
+Admin = Annotated[User, Depends(require_admin)]
